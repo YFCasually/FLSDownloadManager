@@ -272,6 +272,9 @@ public final class FLSDownloadManager: NSObject, ObservableObject, URLSessionDow
         configuration.timeoutIntervalForResource = 7 * 24 * 60 * 60
         configuration.allowsCellularAccess = self.configuration.allowsCellularAccess
         configuration.waitsForConnectivity = self.configuration.waitsForConnectivity
+        // 用户主动发起的下载立即交给系统，完成后允许系统唤醒宿主处理文件。
+        configuration.isDiscretionary = false
+        configuration.sessionSendsLaunchEvents = true
         return URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
     }()
     private var runningTasks: [Int: String] = [:]
@@ -280,6 +283,7 @@ public final class FLSDownloadManager: NSObject, ObservableObject, URLSessionDow
     private var resumeData: [String: Data] = [:]
     private var startedAt: [String: Date] = [:]
     private var backgroundCompletionHandler: (() -> Void)?
+    private var isRestoringTasks = false
 
     /// 创建下载管理器，并按配置恢复已经交给系统管理的后台任务。
     public init(configuration: FLSDownloadConfiguration = .init(), cache: FLSDownloadCache? = nil) {
@@ -355,6 +359,7 @@ public final class FLSDownloadManager: NSObject, ObservableObject, URLSessionDow
     public func cancel(taskID: String) {
         stateQueue.async {
             if let identifier = self.runningTasks.first(where: { $0.value == taskID })?.key {
+                self.runningTasks.removeValue(forKey: identifier)
                 self.session.getAllTasks { tasks in tasks.first(where: { $0.taskIdentifier == identifier })?.cancel() }
             }
             self.resumeData.removeValue(forKey: taskID)
@@ -402,26 +407,54 @@ public final class FLSDownloadManager: NSObject, ObservableObject, URLSessionDow
     public func cacheSize() -> Int64 { cache.cacheSize() }
 
     /// 注册 AppDelegate 在后台 URLSession 完成回调中使用的系统回调。
-    public func setBackgroundCompletionHandler(_ handler: @escaping () -> Void) { backgroundCompletionHandler = handler }
+    public func setBackgroundCompletionHandler(_ handler: @escaping () -> Void) {
+        stateQueue.sync { backgroundCompletionHandler = handler }
+    }
     /// 从系统 URLSession 恢复仍在运行的下载任务。
     public func restoreBackgroundTasks() {
+        // 先阻止调度，等系统任务与本地索引完成匹配后再启动排队项，避免恢复期间重复下载。
+        let shouldRestore = stateQueue.sync {
+            guard !isRestoringTasks else { return false }
+            isRestoringTasks = true
+            return true
+        }
+        guard shouldRestore else { return }
         session.getAllTasks { tasks in
             self.stateQueue.async {
-                for task in tasks where task.taskDescription != nil {
-                    self.runningTasks[task.taskIdentifier] = task.taskDescription!
+                for task in tasks {
+                    guard let id = task.taskDescription, let record = self.records[id],
+                          [.queued, .downloading].contains(record.state) else {
+                        task.cancel()
+                        continue
+                    }
+                    self.runningTasks[task.taskIdentifier] = id
+                    self.updateState(id: id, state: .downloading)
+                    if task.state == .suspended { task.resume() }
                 }
+                // 系统已丢失的在途任务回到队列，保留已有续传数据；失败、暂停、取消项不自动重启。
+                let activeIDs = Set(self.runningTasks.values)
+                for record in Array(self.records.values) where record.state == .downloading && !activeIDs.contains(record.id) {
+                    self.updateState(id: record.id, state: .queued)
+                }
+                self.isRestoringTasks = false
                 self.scheduleNext()
             }
         }
     }
 
     public func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
-        DispatchQueue.main.async { self.backgroundCompletionHandler?(); self.backgroundCompletionHandler = nil }
+        // 文件归档和任务元数据先在状态队列落地，主队列发布完快照后再归还系统唤醒回调。
+        stateQueue.async {
+            let handler = self.backgroundCompletionHandler
+            self.backgroundCompletionHandler = nil
+            DispatchQueue.main.async { handler?() }
+        }
     }
 
     public func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
         stateQueue.async {
-            guard let id = self.runningTasks[downloadTask.taskIdentifier], var record = self.records[id] else { return }
+            guard let id = self.runningTasks[downloadTask.taskIdentifier] ?? downloadTask.taskDescription,
+                  var record = self.records[id], [.queued, .downloading].contains(record.state) else { return }
             let total = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : record.request.expectedContentLength
             let now = Date()
             let elapsed = max(now.timeIntervalSince(self.startedAt[id] ?? now), 0.001)
@@ -437,8 +470,12 @@ public final class FLSDownloadManager: NSObject, ObservableObject, URLSessionDow
     }
 
     public func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        stateQueue.async {
-            guard let id = self.runningTasks[downloadTask.taskIdentifier], let record = self.records[id] else { return }
+        // 系统临时文件仅在此代理回调返回前有效，必须同步移入本组件的缓存目录。
+        // URLSession 使用独立代理队列；状态队列只异步发起系统任务、向主队列发布快照，
+        // 不等待代理回调，因此这里同步串行处理既能保证文件生命周期，也能保持取消及完成事件的顺序。
+        stateQueue.sync {
+            guard let id = self.runningTasks[downloadTask.taskIdentifier] ?? downloadTask.taskDescription,
+                  let record = self.records[id], [.queued, .downloading].contains(record.state) else { return }
             do {
                 let response = downloadTask.response as? HTTPURLResponse
                 guard let status = response?.statusCode, (200...299).contains(status) else { throw FLSDownloadError.httpStatus((downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0) }
@@ -467,8 +504,10 @@ public final class FLSDownloadManager: NSObject, ObservableObject, URLSessionDow
 
     public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         stateQueue.async {
-            guard let id = self.runningTasks[task.taskIdentifier] else { return }
-            self.runningTasks.removeValue(forKey: task.taskIdentifier)
+            let id = self.runningTasks.removeValue(forKey: task.taskIdentifier) ?? task.taskDescription
+            // 取消和暂停的回调只释放并发名额，不覆盖已经确认的终态。
+            defer { self.scheduleNext() }
+            guard let id, let record = self.records[id], [.queued, .downloading].contains(record.state) else { return }
             if let error {
                 let nsError = error as NSError
                 if nsError.code == NSURLErrorCancelled { return }
@@ -476,11 +515,11 @@ public final class FLSDownloadManager: NSObject, ObservableObject, URLSessionDow
             } else if self.records[id]?.state != .completed {
                 self.fail(id: id, error: FLSDownloadError.invalidResponse)
             }
-            self.scheduleNext()
         }
     }
 
     private func scheduleNext() {
+        guard !isRestoringTasks else { return }
         while runningTasks.count < configuration.maximumConcurrentDownloads,
               let next = records.values.first(where: { $0.state == .queued }) {
             start(next)
